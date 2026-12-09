@@ -944,7 +944,7 @@ ruff format .       # format
 mypy engram         # type check (strict)
 ```
 
-### Test coverage (673 tests, 680 with the encryption extra)
+### Test coverage (672 tests, 679 with the encryption extra)
 
 Statement coverage: **90%** (2911 statements, 278 uncovered without the
 encryption tests), measured 2026-11-04 with `pytest --cov=engram
