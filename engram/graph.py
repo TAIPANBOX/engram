@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import UTC, datetime
 
 from engram.embedder import Embedder
+from engram.freshness import is_expired_at
 from engram.models import SearchResult
 from engram.store import Store
 
@@ -22,6 +23,7 @@ def spreading_recall(
     gamma: float = 0.1,
     as_of: datetime | None = None,
     agent_id: str | None = None,
+    drop_expired_at: datetime | None = None,
 ) -> list[SearchResult]:
     """BFS spreading-activation retrieval.
 
@@ -44,15 +46,22 @@ def spreading_recall(
         gamma: Weight of importance score in final score.
         as_of: If set, seeds are restricted to episodes with timestamp <= as_of.
         agent_id: If set, restrict to this agent's episodes.
+        drop_expired_at: If set, episodes whose verification has ended by this
+            moment are neither seeds nor results. Activation still flows
+            through them, so the graph around them reads as it did.
 
     Returns:
         Top-k :class:`SearchResult` ordered by descending combined score.
     """
     query_vec = embedder.embed(query)
     if as_of is not None:
-        seeds = store.search_episodes_as_of(query_vec, k * 3, as_of, agent_id=agent_id)
+        seeds = store.search_episodes_as_of(
+            query_vec, k * 3, as_of, agent_id=agent_id, drop_expired_at=drop_expired_at
+        )
     else:
-        seeds = store.search_episodes(query_vec, k * 3, agent_id=agent_id)
+        seeds = store.search_episodes(
+            query_vec, k * 3, agent_id=agent_id, drop_expired_at=drop_expired_at
+        )
 
     cosine_scores: dict[str, float] = {ep.id: score for ep, score, _dist in seeds}
     graph_act: dict[str, float] = defaultdict(float)
@@ -83,6 +92,8 @@ def spreading_recall(
 
     # Filter to episode nodes only; apply agent scope when set.
     episodes = store.get_episodes_by_ids(list(visited_nodes), agent_id=agent_id)
+    if drop_expired_at is not None:
+        episodes = [ep for ep in episodes if not is_expired_at(ep.valid_until, drop_expired_at)]
 
     results: list[SearchResult] = []
     for ep in episodes:

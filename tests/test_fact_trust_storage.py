@@ -10,6 +10,8 @@ Three nullable columns arrive on ``facts``: ``provenance``, ``refuted_by`` and
 as no recorded source, not refuted and not marked, so a store from before this
 change opens with every row as it was. The step is stamped in
 ``PRAGMA user_version`` (generation 2) and is safe to run again.
+Later generations stamp the marker past 2; these tests read the step's own
+number, ``_FACT_TRUST_AT``, rather than the final one.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from typing import Any
 import pytest
 
 from engram import Engram
-from engram.schema import _SCHEMA_VERSION
+from engram.schema import _FACT_TRUST_AT, _SCHEMA_VERSION
 
 _NEW_COLUMNS = ("provenance", "refuted_by", "undermined_by")
 _REPO = Path(__file__).resolve().parents[1]
@@ -93,7 +95,7 @@ def test_a_store_from_before_the_trust_columns_opens_with_every_row_intact(
         assert mem.why(globex)["refuted_by"] is None
 
     assert set(_NEW_COLUMNS) <= set(_fact_columns(path))
-    assert _user_version(path) == _SCHEMA_VERSION == 2
+    assert _user_version(path) == _SCHEMA_VERSION
 
 
 def test_the_trust_columns_step_is_gated_on_the_schema_marker(tmp_path: Path) -> None:
@@ -124,7 +126,7 @@ def test_the_trust_columns_step_is_gated_on_the_schema_marker(tmp_path: Path) ->
     )
 
     conn = sqlite3.connect(path)
-    conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION - 1}")
+    conn.execute(f"PRAGMA user_version = {_FACT_TRUST_AT - 1}")
     conn.commit()
     conn.close()
     Engram(path=path).close()

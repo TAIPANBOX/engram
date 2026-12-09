@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from engram.embedder import Embedder
+from engram.freshness import freshness_of
 from engram.models import SearchResult
 from engram.store import Store
 
@@ -26,6 +27,7 @@ def recall(
     as_of: datetime | None = None,
     agent_id: str | None = None,
     candidate_limit: int | None = None,
+    include_expired: bool = False,
 ) -> list[SearchResult]:
     """Return the top-k episodes most similar to *query*.
 
@@ -45,14 +47,24 @@ def recall(
         fts_weight: BM25 fraction for hybrid mode (default 0.5).
         as_of: If set, only episodes with timestamp <= as_of are considered.
         agent_id: If set, restrict results to this agent. None searches all agents.
+        include_expired: Return documents whose verification has ended, marked
+            ``expired``. By default they are left out.
 
     Returns:
-        List of :class:`SearchResult` ordered by descending score.
+        List of :class:`SearchResult` ordered by descending score, each with
+        its :attr:`~engram.models.SearchResult.freshness` judged at ``as_of``,
+        or now when ``as_of`` is not set.
     """
+    now = datetime.now(tz=UTC)
+    at = as_of if as_of is not None else now
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    drop_expired_at = None if include_expired else at
+
     if mode == "spreading":
         from engram.graph import spreading_recall
 
-        return spreading_recall(
+        spread = spreading_recall(
             query,
             k,
             store,
@@ -64,7 +76,11 @@ def recall(
             gamma=gamma,
             as_of=as_of,
             agent_id=agent_id,
+            drop_expired_at=drop_expired_at,
         )
+        for result in spread:
+            result.freshness = freshness_of(result.episode, at)
+        return spread
 
     query_vec = embedder.embed(query)
 
@@ -78,13 +94,17 @@ def recall(
             agent_id=agent_id,
             candidate_limit=candidate_limit,
             as_of=as_of,
+            drop_expired_at=drop_expired_at,
         )
     elif as_of is not None:
-        hits = store.search_episodes_as_of(query_vec, k, as_of, agent_id=agent_id)
+        hits = store.search_episodes_as_of(
+            query_vec, k, as_of, agent_id=agent_id, drop_expired_at=drop_expired_at
+        )
     else:
-        hits = store.search_episodes(query_vec, k, agent_id=agent_id)
+        hits = store.search_episodes(
+            query_vec, k, agent_id=agent_id, drop_expired_at=drop_expired_at
+        )
 
-    now = datetime.now(tz=UTC)
     results: list[SearchResult] = []
     for rank, (ep, score, dist) in enumerate(hits):
         store.log_access(ep.id, now, query, rank)
@@ -94,6 +114,7 @@ def recall(
                 score=score,
                 distance=dist,
                 importance=ep.importance_score,
+                freshness=freshness_of(ep, at),
             )
         )
     return results

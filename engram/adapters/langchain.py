@@ -90,6 +90,8 @@ if _LANGCHAIN_AVAILABLE:
                         "importance": r.importance,
                         "provenance": r.episode.provenance,
                         "quarantined": r.episode.quarantined,
+                        "freshness": r.freshness,
+                        "taint_labels": r.taint_labels,
                     },
                 )
                 for r in results

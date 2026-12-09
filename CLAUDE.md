@@ -209,6 +209,28 @@ an absent invariant.
 16. **A check says what the text holds, not which of a writer and its reader finished first.** `@claude 2026-11-06`, carried from stack-k8s#226 and stack-single#167; it records no decision of the owner. Under `set -o pipefail` a pipe into `grep -q` reports the writer too: grep leaves at its first match, a writer with more to write takes SIGPIPE, the pipeline returns 141, and a line that is there reads as missing. In the negative form, `if ... | grep -q bad`, the 141 reads as clean and a refused line passes. The rate follows the load on the machine. Here the one place was `scripts/gates-have-teeth.sh`, which reads a gate's output to judge a failure, so no gate here carried it; this one is carried so the next check written here does not bring the construct in. Every such pipe in live shell code here moved, 1 in one file: to a here-string, `grep -q x <<<"$text"`, or to a pipe into `grep -c x >/dev/null`.
     *(gate: `scripts/no-reader-leaves-a-pipe-early.sh`: a control that breaks a real pipe, known lines through the reader, then every tracked shell file and workflow `run:` step masked down to live code. It refuses to report OK on no shell file, no pipe, no step or a file it lost its place in. Eighteen cases in `scripts/gates-have-teeth.sh`. Not held: `| head`, the same race, which here takes a few lines from a writer of a few lines.)*
 
+17. **A fresh copy of a source is not a fresh fact.** A document carries an
+    owner, the date it was verified and the date that verification ends, all
+    three or none, and the SHA-256 of the content that was verified. Recall
+    leaves out a document whose verification has ended unless
+    `include_expired=True`, in every mode, and still fills `k` with documents
+    that hold. Every result carries `freshness` (`verified`, `unverified`,
+    `changed`, `expired`) and `taint_labels`: empty only for `verified`, else
+    `["unclassified"]`, the word tokenfuse's agent firewall and agent-passport's
+    taint events already use for a source nobody vouched for, never a new one.
+    A copy of a known source inherits its newest verification with the hash, so
+    the same content stays verified and different content reads `changed`. A
+    broken, forged or future-dated record fails closed to `unverified` or
+    `changed`, never `verified`. The MCP `remember` tool takes no verification
+    field. Rows written before the fields read as unverified and never expire,
+    so ranking and every published number are unchanged. The schema step is
+    generation 3 of `PRAGMA user_version`: five nullable episode columns and two
+    indexes, no row rewritten.
+    *(test: `tests/test_source_freshness.py`, one test per scenario in
+    `features/source-freshness.feature`; gate: `scripts/features-are-bound.sh`
+    holds the binding, not the behaviour; the ranking half is
+    `test_recall_matches_the_golden_captured_before_the_change`)*
+
 ## Decisions that have no gate yet
 
 This list is debt, and it is here to stay visible rather than to be tidy.
@@ -336,6 +358,18 @@ When the user approves a decision, add it here in the same session.
   no default, weight or retrieval algorithm. The schema change: three additive
   nullable columns on `facts` (`provenance`, `refuted_by`, `undermined_by`), schema
   generation 2. No new event type. Invariants 13, 14 and 15 hold it.
+- `@decided 2026-12-09`: source freshness, part of the agreed no-spend service
+  changes ahead of the cloud agent runs (item Z13 of the run plan). An index that
+  refreshes itself makes a stale or planted page a "fresh copy" for every agent,
+  so each document gets an owner, a verification date and an expiry; recall drops
+  what expired unless asked and marks it then; anything unverified or changed
+  since verification comes back with the existing `unclassified` taint label so
+  the agent gates can treat it as untrusted. The schema change: five additive
+  nullable columns on `episodes` (`source`, `owner`, `verified_at`,
+  `valid_until`, `verified_sha256`) and two indexes, schema generation 3. One
+  recall default changed (expired documents are left out); no weight or ranking
+  algorithm did, and a store without expiry dates returns what it returned.
+  Invariant 17 holds it.
 
 ## Escalate, do not push through
 

@@ -5,6 +5,18 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Source freshness: a fresh copy of a source is not a fresh fact.** `observe()`, `ObserveInput` and `AsyncEngram.observe()` take `source`, `owner`, `verified_at` and `valid_until`; the last three go together or not at all. Engram stores the SHA-256 of the content that was verified. A copy of a known `source` written without a verification of its own inherits the source's newest one, hash included, so a refresh that brings the same content stays verified and one that brings different content reads as `changed`. `Engram.verify(episode_id, *, owner, valid_until, verified_at=None)` (and `AsyncEngram.verify`) verifies a document already in the store.
+- **`SearchResult.freshness` and `SearchResult.taint_labels`.** Every recall result says whether it is `verified`, `unverified`, `changed` or `expired`, judged at `as_of` or now. `taint_labels` is empty for a verified document and `["unclassified"]` for anything else: the label the agent gates already use for a source nobody vouched for. The LangChain retriever and the LlamaIndex memory put both in their metadata; the MCP `recall` tool returns them with `source`, `owner`, `verified_at` and `valid_until`.
+- Hostile input is refused at write and on import: a partial verification, dates that are text, numbers, booleans or plain dates, a verification dated in the future or an expiry not after it, and an owner or source that is empty, oversized or carries control characters. A record forged or broken in the file reads as `unverified` or `changed`, never `verified`, and never fails a recall.
+- `features/source-freshness.feature`, 25 scenarios, each bound to a test in `tests/test_source_freshness.py`. CLAUDE.md invariant 17.
+
+### Changed
+- **`recall()` leaves out documents whose verification has ended**, in every mode, unless `include_expired=True` (also on `AsyncEngram.recall` and the MCP `recall` tool), and still returns `k` documents that hold. Documents without an expiry, which is every document written before this release, are never left out, so ranking, scores and the published recall numbers are unchanged; the golden recall test passes as it did.
+- **Schema generation 3** (`PRAGMA user_version`): five nullable columns on `episodes` (`source`, `owner`, `verified_at`, `valid_until`, `verified_sha256`) and indexes on `source` and `valid_until`, added once, idempotent, no row rewritten. A row written before them reads as unverified. `export_json()` carries them and `import_json()` reads a document without them.
+
 ## [3.1.0] - 2026-11-04
 
 ### Added

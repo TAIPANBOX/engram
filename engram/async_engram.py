@@ -100,6 +100,10 @@ class AsyncEngram:
         emotional_valence: float = 0.0,
         provenance: str = DEFAULT_PROVENANCE,
         quarantined: bool = False,
+        source: str | None = None,
+        owner: str | None = None,
+        verified_at: datetime | None = None,
+        valid_until: datetime | None = None,
     ) -> str:
         """Async version of :meth:`~engram.core.Engram.observe`.
 
@@ -115,6 +119,27 @@ class AsyncEngram:
             emotional_valence=emotional_valence,
             provenance=provenance,
             quarantined=quarantined,
+            source=source,
+            owner=owner,
+            verified_at=verified_at,
+            valid_until=valid_until,
+        )
+
+    async def verify(
+        self,
+        episode_id: str,
+        *,
+        owner: str,
+        valid_until: datetime,
+        verified_at: datetime | None = None,
+    ) -> None:
+        """Async version of :meth:`~engram.core.Engram.verify`."""
+        await asyncio.to_thread(
+            self._engram.verify,
+            episode_id,
+            owner=owner,
+            valid_until=valid_until,
+            verified_at=verified_at,
         )
 
     async def observe_many(self, items: list[ObserveInput]) -> list[str]:
@@ -143,6 +168,7 @@ class AsyncEngram:
         cross_agent: bool = False,
         k_inner: int | None = None,
         candidate_limit: int | None = None,
+        include_expired: bool = False,
     ) -> list[SearchResult]:
         """Async version of :meth:`~engram.core.Engram.recall`.
 
@@ -162,6 +188,7 @@ class AsyncEngram:
             cross_agent=cross_agent,
             k_inner=k_inner,
             candidate_limit=candidate_limit,
+            include_expired=include_expired,
         )
 
     # ------------------------------------------------------------------

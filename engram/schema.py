@@ -35,13 +35,22 @@ DEFAULT_DIM: int = 384
 # are nullable with no default, so nothing is rewritten and a row written
 # before them reads as no recorded source, not refuted and not marked.
 #
+# Generation 3 adds the five episode columns behind source freshness:
+# ``source``, ``owner``, ``verified_at``, ``valid_until`` and
+# ``verified_sha256``, plus an index on ``source`` (a refreshed copy looks up
+# its source's last verification) and on ``valid_until`` (recall counts what
+# has expired to size its over-fetch). All five are nullable with no default,
+# so nothing is rewritten and a row written before them reads as unverified
+# and never expires.
+#
 # Each generation is its own step, run when the marker is below its number and
 # stamping the marker as its last act. A store at 1 therefore runs only the
 # second, and an interrupted run leaves the marker behind so the step repeats,
 # which costs a pass rather than a half-migrated store.
 _FTS_REBUILT_AT = 1
 _FACT_TRUST_AT = 2
-_SCHEMA_VERSION = 2
+_SOURCE_FRESHNESS_AT = 3
+_SCHEMA_VERSION = 3
 
 # vec0 preallocates one chunk per partition, so the value trades scan speed
 # against wasted space in stores with many small agents. Measured at 50k
@@ -87,7 +96,12 @@ CREATE TABLE IF NOT EXISTS episodes (
     importance_score REAL NOT NULL DEFAULT 1.0,
     agent_id        TEXT DEFAULT NULL,
     provenance      TEXT DEFAULT NULL,
-    quarantined     INTEGER DEFAULT NULL
+    quarantined     INTEGER DEFAULT NULL,
+    source          TEXT DEFAULT NULL,
+    owner           TEXT DEFAULT NULL,
+    verified_at     DATETIME DEFAULT NULL,
+    valid_until     DATETIME DEFAULT NULL,
+    verified_sha256 TEXT DEFAULT NULL
 );
 
 CREATE TABLE IF NOT EXISTS facts (
@@ -265,6 +279,32 @@ def _add_fact_trust_columns_once(conn: sqlite3.Connection) -> None:
     conn.execute(f"PRAGMA user_version = {_FACT_TRUST_AT:d}")
 
 
+def _add_source_freshness_columns_once(conn: sqlite3.Connection) -> None:
+    """Add the five episode freshness columns and their two indexes, once per store.
+
+    The same shape as :func:`_add_fact_trust_columns_once`: a new store already
+    has the columns from ``_DDL``, so the ALTERs fail as duplicates and are
+    suppressed; the indexes are ``IF NOT EXISTS``; the stamp goes last, so an
+    interrupted run repeats the step rather than marking it done. The indexes
+    live here and not beside the older ones in :func:`migrate`, because they
+    name columns that only exist once this step has run.
+    """
+    if int(conn.execute("PRAGMA user_version").fetchone()[0]) >= _SOURCE_FRESHNESS_AT:
+        return
+    for column in (
+        "source TEXT DEFAULT NULL",
+        "owner TEXT DEFAULT NULL",
+        "verified_at DATETIME DEFAULT NULL",
+        "valid_until DATETIME DEFAULT NULL",
+        "verified_sha256 TEXT DEFAULT NULL",
+    ):
+        with contextlib.suppress(*_OP_ERRORS):
+            conn.execute(f"ALTER TABLE episodes ADD COLUMN {column}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_episodes_source ON episodes(source)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_episodes_valid_until ON episodes(valid_until)")
+    conn.execute(f"PRAGMA user_version = {_SOURCE_FRESHNESS_AT:d}")
+
+
 def migrate(conn: sqlite3.Connection, dim: int = DEFAULT_DIM) -> None:
     """Create all tables and the vector index. Idempotent — safe to call repeatedly."""
     conn.enable_load_extension(True)
@@ -352,6 +392,8 @@ def migrate(conn: sqlite3.Connection, dim: int = DEFAULT_DIM) -> None:
     )
     # Index any pre-existing episodes that predate this migration.
     _rebuild_fts_once(conn)
-    # Then the fact trust columns, which stamp the marker to its final value.
+    # Then the fact trust columns, then the source freshness columns, which
+    # stamp the marker to its final value.
     _add_fact_trust_columns_once(conn)
+    _add_source_freshness_columns_once(conn)
     conn.commit()
