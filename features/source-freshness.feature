@@ -78,6 +78,12 @@ Feature: A fresh copy of a source is not a fresh fact
     Then it reads as verified
     And verifying an id that is unknown, or another agent's, raises KeyError
 
+  # @test:test_a_verification_is_inherited_only_within_the_agent_that_holds_it
+  Scenario: One agent's verification does not pass to another agent's copy of the same source
+    Given an agent that verified a page and then stored an identical refresh of it
+    When another agent in the same file stores the same page from the same source
+    Then the first agent's copies read as verified and the other agent's copy reads as unverified
+
   # @test:test_observe_many_carries_and_inherits_verification
   Scenario: Bulk ingestion carries verification and refreshes inherit it
     Given a batch holding a verified page and, later in the same batch, an identical and a changed copy of its source
@@ -151,7 +157,8 @@ Feature: A fresh copy of a source is not a fresh fact
 
   # @test:test_an_import_with_forged_verification_fields_is_refused
   Scenario: An import whose verification fields are malformed is refused whole
-    Given an export whose verification date is text that is not a date, or whose hash is not a hash
+    Given an export whose verification date is text that is not a date, whose hash is not a hash,
+      whose verification is partial, or whose expiry precedes its verification
     When it is imported
     Then it raises ValueError and nothing from the document is stored
 
