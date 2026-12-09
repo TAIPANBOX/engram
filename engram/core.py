@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 from engram.decay import run_decay
 from engram.embedder import DEFAULT_MODEL, Embedder
 from engram.events import EventLog, resolve_events_path
+from engram.freshness import check_source, check_verification, content_sha256
 from engram.importance import DecayConfig
 from engram.models import (
     DEFAULT_PROVENANCE,
@@ -200,6 +201,10 @@ class Engram:
         timestamp: datetime | None = None,
         provenance: str = DEFAULT_PROVENANCE,
         quarantined: bool = False,
+        source: str | None = None,
+        owner: str | None = None,
+        verified_at: datetime | None = None,
+        valid_until: datetime | None = None,
     ) -> str:
         """Record a new episodic observation.
 
@@ -224,6 +229,20 @@ class Engram:
             quarantined: The writer had read untrusted content before this
                 write, so the content may carry instructions it picked up
                 there. Stored and returned with every read of the episode.
+            source: The document this is a copy of, such as a URL or a wiki
+                path. A copy written without a verification of its own takes
+                the source's newest verification, bound to the content that
+                was verified: the same content reads as verified, different
+                content as ``changed``. Text with control characters, empty or
+                over 2048 characters raises ``ValueError``.
+            owner: Who verified the content. Give all three of ``owner``,
+                ``verified_at`` and ``valid_until``, or none; anything else
+                raises ``ValueError``. Engram stores what the caller declares,
+                as with ``provenance``; the MCP server takes none of the three.
+            verified_at: When it was verified. A datetime, not after now.
+            valid_until: Until when the verification holds. A datetime after
+                ``verified_at``. Once it has passed, :meth:`recall` leaves the
+                document out unless ``include_expired=True``.
 
         Returns:
             The episode id (UUID string).
@@ -241,6 +260,7 @@ class Engram:
             emotional_valence=emotional_valence,
             provenance=check_provenance(provenance),
             quarantined=quarantined,
+            **self._verification_fields(content, source, owner, verified_at, valid_until),
         )
         embedding = self._embedder.embed(content)
         self._store.insert_episode(ep, embedding)
@@ -275,20 +295,35 @@ class Engram:
 
         now = datetime.now(tz=UTC)
         episode_ids = [str(uuid.uuid4()) for _ in items]
-        episodes = [
-            Episode(
-                id=ep_id,
-                content=item.content,
-                timestamp=item.timestamp or now,
-                actors=item.actors,
-                tags=item.tags,
-                salience=item.salience,
-                emotional_valence=item.emotional_valence,
-                provenance=check_provenance(item.provenance),
-                quarantined=item.quarantined,
+        # A copy later in the batch takes the verification of an earlier copy
+        # of the same source, exactly as it would across two observe() calls.
+        batch_verified: dict[str, dict[str, Any]] = {}
+        episodes: list[Episode] = []
+        for ep_id, item in zip(episode_ids, items, strict=True):
+            fields = self._verification_fields(
+                item.content,
+                item.source,
+                item.owner,
+                item.verified_at,
+                item.valid_until,
+                batch_verified,
             )
-            for ep_id, item in zip(episode_ids, items, strict=True)
-        ]
+            if item.source is not None and fields["verified_sha256"] is not None:
+                batch_verified[item.source] = fields
+            episodes.append(
+                Episode(
+                    id=ep_id,
+                    content=item.content,
+                    timestamp=item.timestamp or now,
+                    actors=item.actors,
+                    tags=item.tags,
+                    salience=item.salience,
+                    emotional_valence=item.emotional_valence,
+                    provenance=check_provenance(item.provenance),
+                    quarantined=item.quarantined,
+                    **fields,
+                )
+            )
         embeddings = self._embedder.embed_batch([item.content for item in items])
         self._store.insert_episode_batch(episodes, embeddings)
         if self._events is not None:
@@ -298,6 +333,91 @@ class Engram:
                 [{"memory_id": ep_id, "kind": "episodic"} for ep_id in episode_ids],
             )
         return episode_ids
+
+    def _verification_fields(
+        self,
+        content: str,
+        source: str | None,
+        owner: str | None,
+        verified_at: datetime | None,
+        valid_until: datetime | None,
+        batch: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """The freshness fields a new episode is written with.
+
+        A verification given with the write is checked and bound to this
+        content. Without one, a copy of a known source takes that source's
+        newest verification (from earlier in *batch*, else from the store),
+        hash included, so it reads as verified only if its content is the
+        content that was verified.
+        """
+        fields: dict[str, Any] = {
+            "source": check_source(source),
+            "owner": None,
+            "verified_at": None,
+            "valid_until": None,
+            "verified_sha256": None,
+        }
+        checked = check_verification(owner, verified_at, valid_until)
+        if checked is not None:
+            fields.update(zip(("owner", "verified_at", "valid_until"), checked, strict=True))
+            fields["verified_sha256"] = content_sha256(content)
+            return fields
+        if source is None:
+            return fields
+        if batch is not None and source in batch:
+            inherited = batch[source]
+            for key in ("owner", "verified_at", "valid_until", "verified_sha256"):
+                fields[key] = inherited[key]
+            return fields
+        latest = self._store.latest_verification(source)
+        if latest is not None:
+            keys = ("owner", "verified_at", "valid_until", "verified_sha256")
+            fields.update(zip(keys, latest, strict=True))
+        return fields
+
+    def verify(
+        self,
+        episode_id: str,
+        *,
+        owner: str,
+        valid_until: datetime,
+        verified_at: datetime | None = None,
+    ) -> None:
+        """Record that *owner* verified an episode's current content.
+
+        The verification is bound to the content as it is now: if the stored
+        content later differs, the episode reads as ``changed``. Later copies
+        of the same ``source`` inherit this verification.
+
+        Args:
+            episode_id: The episode to verify (returned by :meth:`observe`).
+            owner: Who verified it.
+            valid_until: Until when the verification holds; after
+                ``verified_at``.
+            verified_at: When it was verified. Defaults to now; not after now.
+
+        Raises:
+            KeyError: If no episode with this id exists, or it belongs to a
+                different agent than this instance's ``agent_id``.
+            ValueError: If the verification is malformed (see :meth:`observe`).
+        """
+        when = verified_at if verified_at is not None else datetime.now(tz=UTC)
+        checked = check_verification(owner, when, valid_until)
+        assert checked is not None  # all three were given
+        episode = self._store.get_episode(episode_id, agent_id=self._agent_id)
+        if episode is None:
+            raise KeyError(f"Episode not found: {episode_id!r}")
+        checked_owner, at, until = checked
+        if not self._store.set_verification(
+            episode_id,
+            checked_owner,
+            at,
+            until,
+            content_sha256(episode.content),
+            agent_id=self._agent_id,
+        ):
+            raise KeyError(f"Episode not found: {episode_id!r}")
 
     # ------------------------------------------------------------------
     # Read
@@ -317,6 +437,7 @@ class Engram:
         cross_agent: bool = False,
         k_inner: int | None = None,
         candidate_limit: int | None = None,
+        include_expired: bool = False,
     ) -> list[SearchResult]:
         """Retrieve the top-k episodes most semantically similar to *query*.
 
@@ -343,9 +464,17 @@ class Engram:
                 after the vector search; both are now constraints inside it, so
                 there is no inner limit left to tune.
             candidate_limit: Candidate search limit per source for hybrid search (defaults to k * 4).
+            include_expired: Return documents whose verification has ended,
+                marked ``expired``. By default they are left out, and the
+                result is still filled with k documents that hold. Expiry is
+                judged at ``as_of`` when it is set, else now.
 
         Returns:
-            List of :class:`SearchResult` ordered by descending score.
+            List of :class:`SearchResult` ordered by descending score. Each
+            carries ``freshness`` (``verified``, ``unverified``, ``changed`` or
+            ``expired``) and ``taint_labels``: empty for a verified document,
+            ``["unclassified"]`` for anything else, which is the label the
+            agent gates use for a source nobody vouched for.
         """
         if k_inner is not None:
             warnings.warn(
@@ -369,6 +498,7 @@ class Engram:
             as_of=as_of,
             agent_id=agent_id,
             candidate_limit=candidate_limit,
+            include_expired=include_expired,
         )
 
     # ------------------------------------------------------------------

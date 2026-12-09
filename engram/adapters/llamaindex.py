@@ -140,6 +140,8 @@ if _LLAMAINDEX_AVAILABLE:
                             additional_kwargs={
                                 "provenance": r.episode.provenance,
                                 "quarantined": r.episode.quarantined,
+                                "freshness": r.freshness,
+                                "taint_labels": r.taint_labels,
                             },
                         )
                     )

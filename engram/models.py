@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
@@ -22,6 +22,25 @@ DEFAULT_PROVENANCE = "external"
 _TRUST_ORDER: tuple[str, ...] = (UNKNOWN_PROVENANCE, "external", "tool", "user")
 # The one source a reader may take as the person's own words.
 TRUSTED_PROVENANCE = "user"
+
+# How a recalled document stands against its last verification (see
+# engram.freshness). Only VERIFIED is clean: an owner verified this exact
+# content and the verification still holds at the moment asked about.
+FRESHNESS_VERIFIED = "verified"
+# Nobody verified it, the record is incomplete or broken, or it is dated after
+# the moment asked about. Every document written before verification existed.
+FRESHNESS_UNVERIFIED = "unverified"
+# Verified once, but the content no longer matches what was verified: a
+# refreshed copy of the source, or an edit made underneath the record.
+FRESHNESS_CHANGED = "changed"
+# The verification ran out. Left out of recall unless asked for.
+FRESHNESS_EXPIRED = "expired"
+# The taint label a document carries when it is anything but verified. It is
+# the word the agent gates already use for a source nobody vouched for:
+# tokenfuse's agent firewall puts ``unclassified`` on a tool nobody classified
+# and fails closed on it, and agent-passport's taint events carry it in
+# ``labels``. A new word here would be one no gate acts on.
+UNVERIFIED_SOURCE_LABEL = "unclassified"
 
 
 def check_provenance(value: str) -> str:
@@ -104,6 +123,29 @@ def _legacy_flag(row: tuple[Any, ...], index: int) -> int | None:
     return int(row[index])
 
 
+def parse_stored_datetime(value: Any) -> datetime | None:
+    """Read a stored verification date, or ``None`` when it is not one.
+
+    Engram writes these in one canonical UTC form. Anything else in the column
+    (a hand edit, a forged row) reads as absent rather than raising, so a
+    broken record makes its episode read as unverified instead of failing the
+    whole recall. A naive value reads as UTC, as every engram timestamp does.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _stored_datetime(row: tuple[Any, ...], index: int) -> datetime | None:
+    return parse_stored_datetime(row[index]) if len(row) > index else None
+
+
 @dataclass
 class Episode:
     """A raw observed event stored in the episodic memory."""
@@ -121,12 +163,25 @@ class Episode:
     provenance: str = UNKNOWN_PROVENANCE
     # Written after its session read untrusted content (see engram.mcp_server).
     quarantined: bool = False
+    # The document this episode is a copy of (a URL, a wiki path), so a later
+    # copy of the same source can be compared with what was verified.
+    source: str | None = None
+    # Who verified the content, when, and until when that verification holds.
+    # All three or none. A stored value that does not parse reads as None, and
+    # the episode then reads as unverified (see engram.freshness).
+    owner: str | None = None
+    verified_at: datetime | None = None
+    valid_until: datetime | None = None
+    # SHA-256 of the content that was verified, so a copy whose content
+    # differs reads as changed rather than inheriting the verification.
+    verified_sha256: str | None = None
 
     @classmethod
     def from_row(cls, row: tuple[Any, ...]) -> Episode:
         """Construct from a DB row (id, content, timestamp, actors, tags, salience,
         emotional_valence, summary_of, importance_score[, agent_id[, provenance
-        [, quarantined]]]).
+        [, quarantined[, source, owner, verified_at, valid_until,
+        verified_sha256]]]]).
 
         A NULL provenance is a row written before the column existed, and reads
         as unknown, never as a trusted source.
@@ -153,6 +208,11 @@ class Episode:
             agent_id=row[9] if len(row) > 9 else None,
             provenance=(UNKNOWN_PROVENANCE if legacy or recorded is None else recorded),
             quarantined=legacy or bool(quarantined),
+            source=row[12] if len(row) > 12 else None,
+            owner=row[13] if len(row) > 13 else None,
+            verified_at=_stored_datetime(row, 14),
+            valid_until=_stored_datetime(row, 15),
+            verified_sha256=row[16] if len(row) > 16 else None,
         )
 
 
@@ -164,6 +224,20 @@ class SearchResult:
     score: float  # cosine similarity in [0, 1], higher is better
     distance: float  # raw L2 distance from vec index
     importance: float = 1.0  # cached importance score at time of retrieval
+    # How the document stands against its last verification, judged at the
+    # moment the recall asked about (see engram.freshness). A result built
+    # without one reads as unverified, never as verified.
+    freshness: str = FRESHNESS_UNVERIFIED
+
+    @property
+    def taint_labels(self) -> list[str]:
+        """The taint labels a gate should put on this result: none when verified.
+
+        Anything but a verified, unchanged, unexpired document carries
+        ``unclassified``, the label the agent gates use for a source nobody
+        vouched for.
+        """
+        return [] if self.freshness == FRESHNESS_VERIFIED else [UNVERIFIED_SOURCE_LABEL]
 
 
 @dataclass
@@ -341,6 +415,10 @@ class ObserveInput:
         provenance: Where the content came from: ``"user"``, ``"tool"`` or
             ``"external"``. Defaults to ``"external"``.
         quarantined: Written after the writer read untrusted content.
+        source: The document this is a copy of. See :meth:`Engram.observe`.
+        owner: Who verified the content. All three verification fields or none.
+        verified_at: When it was verified.
+        valid_until: Until when that verification holds.
     """
 
     content: str
@@ -351,6 +429,10 @@ class ObserveInput:
     timestamp: datetime | None = None
     provenance: str = DEFAULT_PROVENANCE
     quarantined: bool = False
+    source: str | None = None
+    owner: str | None = None
+    verified_at: datetime | None = None
+    valid_until: datetime | None = None
 
 
 @dataclass

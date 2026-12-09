@@ -14,6 +14,7 @@ from typing import Any, TypeVar, cast
 
 import numpy as np
 
+from engram.freshness import is_expired_at, is_expired_raw
 from engram.models import (
     EmbeddedVector,
     Entity,
@@ -22,6 +23,7 @@ from engram.models import (
     ForgetResult,
     ReflectionRun,
     least_trusted,
+    parse_stored_datetime,
 )
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -121,10 +123,48 @@ def _escape_fts5_query(query: str) -> str:
     return " OR ".join(f'"{tok}"' for tok in tokens)
 
 
-_EPISODE_COLS = (
-    "id, content, timestamp, actors, tags, salience, "
-    "emotional_valence, summary_of, importance_score, agent_id, provenance, quarantined"
+_EPISODE_COLUMNS: tuple[str, ...] = (
+    "id",
+    "content",
+    "timestamp",
+    "actors",
+    "tags",
+    "salience",
+    "emotional_valence",
+    "summary_of",
+    "importance_score",
+    "agent_id",
+    "provenance",
+    "quarantined",
+    "source",
+    "owner",
+    "verified_at",
+    "valid_until",
+    "verified_sha256",
 )
+_EPISODE_COLS = ", ".join(_EPISODE_COLUMNS)
+# The same list qualified for the KNN joins, whose rows carry v.distance after it.
+_EPISODE_COLS_E = ", ".join(f"e.{c}" for c in _EPISODE_COLUMNS)
+_N_EPISODE_COLS = len(_EPISODE_COLUMNS)
+_INSERT_EPISODE = (
+    "INSERT INTO episodes (id, content, timestamp, actors, tags, salience, "
+    "emotional_valence, summary_of, agent_id, provenance, quarantined, source, owner, "
+    "verified_at, valid_until, verified_sha256) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def _iso_or_none(dt: datetime | None) -> str | None:
+    return _iso_utc(dt) if dt is not None else None
+
+
+def _unexpired(
+    hits: list[tuple[Episode, float, float]], at: datetime | None
+) -> list[tuple[Episode, float, float]]:
+    """*hits* without the episodes whose verification has ended by *at*."""
+    if at is None:
+        return hits
+    return [hit for hit in hits if not is_expired_at(hit[0].valid_until, at)]
 
 
 _ACCESS_LOG_FLUSH_SIZE = 50  # flush buffer after this many entries
@@ -217,29 +257,123 @@ class Store:
                 if self._tx_depth == 0:
                     self._conn.commit()
 
+    def _episode_params(self, ep: Episode) -> tuple[Any, ...]:
+        """The values :data:`_INSERT_EPISODE` takes for *ep*, in its column order."""
+        return (
+            ep.id,
+            ep.content,
+            _iso_utc(ep.timestamp),
+            json.dumps(ep.actors),
+            json.dumps(ep.tags),
+            ep.salience,
+            ep.emotional_valence,
+            json.dumps(ep.summary_of),
+            self._agent_id,
+            ep.provenance,
+            int(ep.quarantined),
+            ep.source,
+            ep.owner,
+            _iso_or_none(ep.verified_at),
+            _iso_or_none(ep.valid_until),
+            ep.verified_sha256,
+        )
+
+    # ------------------------------------------------------------------
+    # Source freshness
+    # ------------------------------------------------------------------
+
+    def count_expired(self, at: datetime, agent_id: str | None = None) -> int:
+        """How many episodes carry a verification that has ended by *at*.
+
+        Recall over-fetches by this many and drops the expired rows, so it
+        still returns k results that hold. Served by ``idx_episodes_valid_until``
+        and zero in any store with no expiry dates, where nothing changes.
+        """
+        agent_clause = " AND agent_id = ?" if agent_id is not None else ""
+        params: tuple[Any, ...] = (_iso_utc(at),)
+        if agent_id is not None:
+            params = (*params, agent_id)
+        row: Any = self._conn.execute(
+            "SELECT count(*) FROM episodes "
+            f"WHERE valid_until IS NOT NULL AND valid_until <= ?{agent_clause}",
+            params,
+        ).fetchone()
+        return int(row[0])
+
+    def latest_verification(self, source: str) -> tuple[str, datetime, datetime, str] | None:
+        """The newest verification recorded for *source* in this instance's scope.
+
+        Returns ``(owner, verified_at, valid_until, verified_sha256)``, or
+        ``None`` when the source was never verified here. A row whose dates do
+        not parse is skipped: a broken record is not passed on to a new copy.
+        """
+        agent_clause = "agent_id = ?" if self._agent_id is not None else "agent_id IS NULL"
+        params: tuple[Any, ...] = (source,)
+        if self._agent_id is not None:
+            params = (*params, self._agent_id)
+        rows: list[Any] = self._conn.execute(
+            "SELECT owner, verified_at, valid_until, verified_sha256 FROM episodes "
+            f"WHERE source = ? AND verified_sha256 IS NOT NULL AND {agent_clause} "
+            "ORDER BY verified_at DESC",
+            params,
+        ).fetchall()
+        for owner, verified_at, valid_until, digest in rows:
+            at = parse_stored_datetime(verified_at)
+            until = parse_stored_datetime(valid_until)
+            if owner and at is not None and until is not None and digest:
+                return str(owner), at, until, str(digest)
+        return None
+
+    def set_verification(
+        self,
+        episode_id: str,
+        owner: str,
+        verified_at: datetime,
+        valid_until: datetime,
+        verified_sha256: str,
+        agent_id: str | None = None,
+    ) -> bool:
+        """Record a verification on one episode. ``False`` when it is not found.
+
+        Args:
+            agent_id: If set, only an episode owned by this agent is found.
+        """
+        agent_clause = " AND agent_id = ?" if agent_id is not None else ""
+        params: tuple[Any, ...] = (
+            owner,
+            _iso_utc(verified_at),
+            _iso_utc(valid_until),
+            verified_sha256,
+            episode_id,
+        )
+        if agent_id is not None:
+            params = (*params, agent_id)
+        cur = self._conn.execute(
+            "UPDATE episodes SET owner = ?, verified_at = ?, valid_until = ?, "
+            f"verified_sha256 = ? WHERE id = ?{agent_clause}",
+            params,
+        )
+        self._conn.commit()
+        return int(cur.rowcount) > 0
+
+    def _knn_hits(self, rows: list[Any]) -> list[tuple[Episode, float, float]]:
+        """Turn KNN rows (episode columns, then v.distance) into result triples."""
+        hits: list[tuple[Episode, float, float]] = []
+        for row in rows:
+            ep = Episode.from_row(tuple(row[:_N_EPISODE_COLS]))
+            distance = float(row[_N_EPISODE_COLS])
+            hits.append((ep, _distance_to_score(distance), distance))
+        return hits
+
+    def _fetch_k(self, k: int, drop_expired_at: datetime | None, agent_id: str | None) -> int:
+        """How many KNN rows to read for *k* results once expired ones are dropped."""
+        if drop_expired_at is None:
+            return k
+        return min(k + self.count_expired(drop_expired_at, agent_id), _VEC_MAX_K)
+
     def insert_episode(self, ep: Episode, embedding: EmbeddedVector) -> None:
         """Persist an episode and its embedding vector."""
-        cur = self._conn.execute(
-            """
-            INSERT INTO episodes (id, content, timestamp, actors, tags,
-                                  salience, emotional_valence, summary_of, agent_id,
-                                  provenance, quarantined)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                ep.id,
-                ep.content,
-                _iso_utc(ep.timestamp),
-                json.dumps(ep.actors),
-                json.dumps(ep.tags),
-                ep.salience,
-                ep.emotional_valence,
-                json.dumps(ep.summary_of),
-                self._agent_id,
-                ep.provenance,
-                int(ep.quarantined),
-            ),
-        )
+        cur = self._conn.execute(_INSERT_EPISODE, self._episode_params(ep))
         rowid: int = cur.lastrowid  # type: ignore[assignment]
         self._conn.execute(
             "INSERT INTO vec_episodes(rowid, agent_id, ts, embedding) VALUES (?, ?, ?, ?)",
@@ -277,12 +411,16 @@ class Store:
         query_embedding: EmbeddedVector,
         k: int,
         agent_id: str | None = None,
+        *,
+        drop_expired_at: datetime | None = None,
     ) -> list[tuple[Episode, float, float]]:
         """Return top-k episodes by vector similarity.
 
         Args:
             agent_id: If set, restrict results to this agent's episodes.
                       If None, search across all agents.
+            drop_expired_at: If set, leave out episodes whose verification has
+                ended by this moment, and still return up to k of the rest.
 
         Returns list of (episode, score, distance) triples, best first.
         """
@@ -296,9 +434,7 @@ class Store:
 
         rows: list[Any] = self._conn.execute(
             f"""
-            SELECT e.id, e.content, e.timestamp, e.actors, e.tags,
-                   e.salience, e.emotional_valence, e.summary_of, e.importance_score,
-                   e.agent_id, e.provenance, e.quarantined, v.distance
+            SELECT {_EPISODE_COLS_E}, v.distance
             FROM vec_episodes v
             JOIN episodes e ON e.rowid = v.rowid
             WHERE v.embedding MATCH ?
@@ -306,16 +442,9 @@ class Store:
               {agent_clause}
             ORDER BY v.distance ASC
             """,
-            (_serialize(query_embedding), k, *tail),
+            (_serialize(query_embedding), self._fetch_k(k, drop_expired_at, agent_id), *tail),
         ).fetchall()
-
-        results: list[tuple[Episode, float, float]] = []
-        for row in rows:
-            ep = Episode.from_row(tuple(row[:12]))
-            distance = float(row[12])
-            score = _distance_to_score(distance)
-            results.append((ep, score, distance))
-        return results
+        return _unexpired(self._knn_hits(rows), drop_expired_at)[:k]
 
     def log_access(
         self, memory_id: str, accessed_at: datetime, query: str | None, rank: int
@@ -433,27 +562,7 @@ class Store:
         self, episodes: list[Episode], embeddings: list[EmbeddedVector]
     ) -> None:
         """Insert multiple episodes and their vectors in a single transaction."""
-        self._conn.executemany(
-            "INSERT INTO episodes (id, content, timestamp, actors, tags, "
-            "salience, emotional_valence, summary_of, agent_id, provenance, quarantined) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    ep.id,
-                    ep.content,
-                    _iso_utc(ep.timestamp),
-                    json.dumps(ep.actors),
-                    json.dumps(ep.tags),
-                    ep.salience,
-                    ep.emotional_valence,
-                    json.dumps(ep.summary_of),
-                    self._agent_id,
-                    ep.provenance,
-                    int(ep.quarantined),
-                )
-                for ep in episodes
-            ],
-        )
+        self._conn.executemany(_INSERT_EPISODE, [self._episode_params(ep) for ep in episodes])
         placeholders = ",".join("?" * len(episodes))
         rowid_rows: list[Any] = self._conn.execute(
             f"SELECT id, rowid FROM episodes WHERE id IN ({placeholders})",
@@ -1202,6 +1311,8 @@ class Store:
         k: int,
         as_of: datetime,
         agent_id: str | None = None,
+        *,
+        drop_expired_at: datetime | None = None,
     ) -> list[tuple[Episode, float, float]]:
         """Like search_episodes but restricted to episodes with timestamp <= as_of.
 
@@ -1211,6 +1322,7 @@ class Store:
 
         Args:
             agent_id: If set, restrict to this agent's episodes.
+            drop_expired_at: As in :meth:`search_episodes`.
         """
         _check_k(k)
         agent_clause = "AND v.agent_id = ?" if agent_id is not None else ""
@@ -1219,9 +1331,7 @@ class Store:
         )
 
         sql = f"""
-            SELECT e.id, e.content, e.timestamp, e.actors, e.tags,
-                   e.salience, e.emotional_valence, e.summary_of, e.importance_score,
-                   e.agent_id, e.provenance, e.quarantined, v.distance
+            SELECT {_EPISODE_COLS_E}, v.distance
             FROM vec_episodes v
             JOIN episodes e ON e.rowid = v.rowid
             WHERE v.embedding MATCH ?
@@ -1231,16 +1341,11 @@ class Store:
             ORDER BY v.distance ASC
         """
 
+        fetch_k = self._fetch_k(k, drop_expired_at, agent_id)
         rows: list[Any] = self._conn.execute(
-            sql, (_serialize(query_embedding), k, *tail)
+            sql, (_serialize(query_embedding), fetch_k, *tail)
         ).fetchall()
-        results: list[tuple[Episode, float, float]] = []
-        for row in rows:
-            ep = Episode.from_row(tuple(row[:12]))
-            distance = float(row[12])
-            score = _distance_to_score(distance)
-            results.append((ep, score, distance))
-        return results
+        return _unexpired(self._knn_hits(rows), drop_expired_at)[:k]
 
     def search_episodes_hybrid(
         self,
@@ -1253,6 +1358,7 @@ class Store:
         agent_id: str | None = None,
         candidate_limit: int | None = None,
         as_of: datetime | None = None,
+        drop_expired_at: datetime | None = None,
     ) -> list[tuple[Episode, float, float]]:
         """Return top-k episodes using BM25 + cosine blended score.
 
@@ -1270,6 +1376,11 @@ class Store:
             candidate_limit: Candidate search limit per source (defaults to k * 4).
             as_of: If set, only episodes with ``timestamp <= as_of`` are
                 considered in both the vector and FTS candidate pools.
+            drop_expired_at: If set, episodes whose verification has ended by
+                this moment are taken out of both candidate pools before the
+                blend. Each pool reads that many more rows first, so it still
+                holds ``candidate_limit`` candidates; with nothing expired the
+                pools, and so the blend, are exactly what they were.
         """
         _check_k(k)
         if candidate_limit is None:
@@ -1299,12 +1410,12 @@ class Store:
             fts_clause += " AND e.timestamp <= ?"
             fts_params = (*fts_params, _iso_utc(as_of))
 
+        extra = 0 if drop_expired_at is None else self.count_expired(drop_expired_at, agent_id)
+
         # --- Vector candidates ---
         vec_rows: list[Any] = self._conn.execute(
             f"""
-            SELECT e.id, e.content, e.timestamp, e.actors, e.tags,
-                   e.salience, e.emotional_valence, e.summary_of, e.importance_score,
-                   e.agent_id, e.provenance, e.quarantined, v.distance
+            SELECT {_EPISODE_COLS_E}, v.distance
             FROM vec_episodes v
             JOIN episodes e ON e.rowid = v.rowid
             WHERE v.embedding MATCH ?
@@ -1312,16 +1423,17 @@ class Store:
               {vec_clause}
             ORDER BY v.distance ASC
             """,
-            (_serialize(query_embedding), candidate_limit, *vec_params),
+            (
+                _serialize(query_embedding),
+                min(candidate_limit + extra, _VEC_MAX_K),
+                *vec_params,
+            ),
         ).fetchall()
+        vec_hits = _unexpired(self._knn_hits(vec_rows), drop_expired_at)[:candidate_limit]
 
         # distance → cosine score, then normalise to [0, 1] across candidates
-        vec_scores: dict[str, float] = {
-            str(row[0]): _distance_to_score(float(row[12])) for row in vec_rows
-        }
-        vec_episodes: dict[str, Episode] = {
-            str(row[0]): Episode.from_row(tuple(row[:12])) for row in vec_rows
-        }
+        vec_scores: dict[str, float] = {ep.id: score for ep, score, _dist in vec_hits}
+        vec_episodes: dict[str, Episode] = {ep.id: ep for ep, _score, _dist in vec_hits}
 
         norm_vec = _minmax_normalize(vec_scores)
 
@@ -1329,7 +1441,7 @@ class Store:
         fts_query = _escape_fts5_query(query)
         fts_rows: list[Any] = self._conn.execute(
             f"""
-            SELECT e.id, -bm25(fts_episodes) AS bm25_score
+            SELECT e.id, -bm25(fts_episodes) AS bm25_score, e.valid_until
             FROM fts_episodes
             JOIN episodes e ON e.rowid = fts_episodes.rowid
             WHERE fts_episodes MATCH ?
@@ -1337,8 +1449,11 @@ class Store:
             ORDER BY bm25_score DESC
             LIMIT ?
             """,
-            (fts_query, *fts_params, candidate_limit),
+            (fts_query, *fts_params, candidate_limit + extra),
         ).fetchall()
+        if drop_expired_at is not None:
+            fts_rows = [row for row in fts_rows if not is_expired_raw(row[2], drop_expired_at)]
+        fts_rows = fts_rows[:candidate_limit]
 
         fts_scores: dict[str, float] = {str(row[0]): float(row[1]) for row in fts_rows}
         norm_fts = _minmax_normalize(fts_scores)

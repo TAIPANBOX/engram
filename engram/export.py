@@ -9,7 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from engram.models import check_fact_provenance, check_provenance
+from engram.freshness import check_owner, check_source, is_sha256_hex
+from engram.models import check_fact_provenance, check_provenance, parse_stored_datetime
 
 if TYPE_CHECKING:
     from engram.core import Engram
@@ -38,7 +39,10 @@ def export_json(mem: Engram, dest: str | Path) -> dict[str, Any]:
     import keeps a row written before those existed reading the way it read
     here. So are a fact's ``provenance``, ``refuted_by`` and ``undermined_by``:
     dropping them would quietly turn a person's fact into one anything can
-    close, and a refuted fact back into one that merely ended.
+    close, and a refuted fact back into one that merely ended. An episode's
+    ``source``, ``owner``, ``verified_at``, ``valid_until`` and
+    ``verified_sha256`` are exported too, so a verified document stays
+    verified across a copy and an unverified one stays unverified.
 
     Args:
         mem: Open Engram instance to export from.
@@ -59,7 +63,8 @@ def export_json(mem: Engram, dest: str | Path) -> dict[str, Any]:
         for row in conn.execute(
             "SELECT id, content, timestamp, actors, tags, salience, "
             "emotional_valence, summary_of, importance_score, agent_id, provenance, "
-            f"quarantined FROM episodes {scope} ORDER BY timestamp ASC",
+            "quarantined, source, owner, verified_at, valid_until, verified_sha256 "
+            f"FROM episodes {scope} ORDER BY timestamp ASC",
             scope_params,
         ).fetchall()
     ]
@@ -110,6 +115,42 @@ def export_json(mem: Engram, dest: str | Path) -> dict[str, Any]:
 
     Path(dest).write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
     return doc
+
+
+_VERIFICATION_KEYS = ("owner", "verified_at", "valid_until", "verified_sha256")
+
+
+def _check_imported_freshness(ep: dict[str, Any]) -> None:
+    """Refuse an episode whose freshness fields are malformed, else default them.
+
+    A document is a file anybody can edit, so its verification is checked the
+    way a write is: the four verification fields all present or all absent,
+    both dates readable, the expiry after the verification, the hash a SHA-256
+    digest, and no control characters in owner or source. Whether the hash
+    matches the content is not checked here: a copy that does not match is
+    imported and reads as ``changed``, which is what it is.
+    """
+    for key in ("source", *_VERIFICATION_KEYS):
+        ep.setdefault(key, None)
+    where = f"episode {ep.get('id')!r}"
+    try:
+        check_source(ep["source"])
+        given = [ep[key] is not None for key in _VERIFICATION_KEYS]
+        if not any(given):
+            return
+        if not all(given):
+            raise ValueError("owner, verified_at, valid_until and verified_sha256 go together")
+        check_owner(ep["owner"])
+        verified_at = parse_stored_datetime(ep["verified_at"])
+        valid_until = parse_stored_datetime(ep["valid_until"])
+        if verified_at is None or valid_until is None:
+            raise ValueError("verified_at and valid_until must be ISO 8601 datetimes")
+        if valid_until <= verified_at:
+            raise ValueError("valid_until must be after verified_at")
+        if not is_sha256_hex(ep["verified_sha256"]):
+            raise ValueError("verified_sha256 must be a lowercase SHA-256 hex digest")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{where}: {exc}") from exc
 
 
 def import_json(mem: Engram, src: str | Path, *, merge: bool = False) -> dict[str, int]:
@@ -170,6 +211,7 @@ def import_json(mem: Engram, src: str | Path, *, merge: bool = False) -> dict[st
             except ValueError as exc:
                 raise ValueError(f"fact {fact['id']!r}: refuted_by: {exc}") from exc
 
+    # Every episode is checked before any is written, as the facts are above.
     for ep in doc.get("episodes", []):
         # A document exported before provenance existed has no such key. It
         # imports as NULL, which reads as unknown, never as a trusted source.
@@ -179,13 +221,19 @@ def import_json(mem: Engram, src: str | Path, *, merge: bool = False) -> dict[st
         # The same for the quarantine mark: a document written before it
         # existed imports as NULL, which reads as quarantined.
         ep.setdefault("quarantined", None)
+        # And for the freshness fields: absent, they import as NULL, which
+        # reads as unverified and never expires.
+        _check_imported_freshness(ep)
+
+    for ep in doc.get("episodes", []):
         conn.execute(
             f"INSERT {on_conflict} INTO episodes "
             "(id, content, timestamp, actors, tags, salience, emotional_valence, "
-            "summary_of, importance_score, agent_id, provenance, quarantined) "
+            "summary_of, importance_score, agent_id, provenance, quarantined, source, "
+            "owner, verified_at, valid_until, verified_sha256) "
             "VALUES (:id, :content, :timestamp, :actors, :tags, :salience, "
             ":emotional_valence, :summary_of, :importance_score, :agent_id, :provenance, "
-            ":quarantined)",
+            ":quarantined, :source, :owner, :verified_at, :valid_until, :verified_sha256)",
             ep,
         )
         if conn.execute("SELECT changes()").fetchone()[0]:

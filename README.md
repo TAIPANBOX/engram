@@ -196,6 +196,7 @@ Engram is a **cognitive memory layer** for AI agents - a single local file (`age
 - **Debug beliefs**: when the agent says "Ivan works at Globex," call `mem.why(fact_id)` to see exactly which episode produced that belief, which reflection run extracted it, which model, and with what confidence.
 - **Erase a person**: `forget_entity("Ivan")` permanently removes all episodes, facts, and graph edges connected to Ivan - a proper GDPR right-to-be-forgotten.
 - **Keep a person's word**: a fact that traces to the person's own words (provenance `user`, not quarantined) is not closed or overridden by anything a model writes. The attempt is recorded beside it and reported as a `contradiction_found` event, not turned into a quiet replacement. See [A person's word, and refuting a fact](#a-persons-word-and-refuting-a-fact).
+- **Tell a fresh copy from a fresh fact**: a document can carry its owner, the date it was verified and the date that verification ends. Recall leaves out what has expired, and anything nobody verified, or whose content changed since it was verified, comes back with the taint label `unclassified`. See [A fresh copy is not a fresh fact](#a-fresh-copy-is-not-a-fresh-fact).
 - **Correct a belief without losing it**: `mem.refute_fact(fact_id)` closes the fact, keeps it in the timeline, and marks every fact derived from it instead of deleting any of them.
 - **Query the past**: `mem.recall("Ivan employer", as_of=datetime(2024, 3, 1))` returns what the agent knew at that exact point in time, not what it knows now.
 - **Run multiple agents**: a planner and a coder can share one file - each sees its own episodes, both benefit from shared extracted facts.
@@ -329,6 +330,36 @@ to let an agent act on untrusted context. Through TokenFuse's MCP broker, Engram
 extra step. A framework that places memory directly into the prompt, without a tool call,
 declares it by sending the request header `x-fuse-taint: memory` whenever that memory is
 `external`, `tool`, `unknown` or quarantined.
+
+### A fresh copy is not a fresh fact
+
+An index that refreshes itself turns a stale or planted page into a "fresh copy" for every
+agent that reads it, and it does so quickly. Being recent says nothing about whether anybody
+stands behind the content. So a document can carry who verified it, when, and until when:
+
+```python
+mem.observe(
+    "Invoices are issued on the first working day of the month",
+    source="wiki/billing/invoices",
+    owner="billing-owners",
+    verified_at=datetime(2026, 12, 1, tzinfo=UTC),
+    valid_until=datetime(2027, 3, 1, tzinfo=UTC),
+)
+for r in mem.recall("when are invoices issued?"):
+    print(r.freshness, r.taint_labels, r.episode.content)
+```
+
+Engram keeps the SHA-256 of the verified content. Recall leaves out a document whose
+verification has ended (`include_expired=True` returns it, marked `expired`), and every result
+says whether it is `verified`, `unverified`, `changed` or `expired`. Only `verified` comes back
+without a taint label; everything else carries `unclassified`, the label TokenFuse's agent
+firewall already applies to a source nobody vouched for. A refreshed copy of a known source
+keeps the verification only if its content is the content that was verified, so a nightly
+refresh that slips an instruction into a page comes back `changed`. A framework placing
+recalled text straight into a prompt can pass the result's `taint_labels` on in
+`x-fuse-taint`. Documents written before this existed read as `unverified`, and nothing
+without an expiry date is ever left out, so ranking and the numbers below are unchanged.
+Details: [source freshness](docs/api-reference.md#source-freshness-owner-verification-date-expiry).
 
 ### A person's word, and refuting a fact
 
@@ -913,7 +944,7 @@ ruff format .       # format
 mypy engram         # type check (strict)
 ```
 
-### Test coverage (614 tests, 621 with the encryption extra)
+### Test coverage (673 tests, 680 with the encryption extra)
 
 Statement coverage: **90%** (2911 statements, 278 uncovered without the
 encryption tests), measured 2026-11-04 with `pytest --cov=engram
@@ -974,6 +1005,11 @@ tests/
                           scope, the MCP why tool and the CLI timeline
   test_fact_trust_storage.py  schema generation 2 (migration and its marker),
                           export/import of the new columns, the memory server's refusal message
+  test_source_freshness.py  owner, verification date and expiry; recall leaves out
+                          what expired; unverified and changed documents carry the
+                          unclassified taint label; the injection case; hostile input
+                          and forged rows; schema generation 3; export/import; MCP
+                          (features/source-freshness.feature, held the same way)
   test_events.py         Agent Passport NDJSON event exporter: schema validation,
                           fail-open on I/O error, skip-on-empty agent_id, warn-on-
                           nonconforming agent_id, off-by-default, bulk and cascade

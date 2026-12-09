@@ -72,7 +72,7 @@ with Engram(path=":memory:") as mem:
 
 ---
 
-### `observe(content, *, actors, tags, salience, emotional_valence, timestamp, provenance) → str`
+### `observe(content, *, actors, tags, salience, emotional_valence, timestamp, provenance, quarantined, source, owner, verified_at, valid_until) → str`
 
 Record a raw episodic observation. Returns the episode id. No LLM call. A median of 8 ms on an Apple Silicon Mac (`engram-bench latency`, 200 writes, 2026-10-13).
 
@@ -104,6 +104,66 @@ from the caller (see [MCP Server](#mcp-server)). An episode written before the m
 existed reads as quarantined, and its provenance as `"unknown"`: the source it
 recorded then was whatever the writer declared, `user` included.
 
+#### Source freshness: owner, verification date, expiry
+
+A fresh copy of a source is not a fresh fact. An index that refreshes itself makes a
+stale or planted page into a "fresh copy" for every agent that reads it, so a document
+can carry who verified it, when, and until when that verification holds:
+
+```python
+mem.observe(
+    "Invoices are issued on the first working day of the month",
+    source="wiki/billing/invoices",   # the document this is a copy of
+    owner="billing-owners",
+    verified_at=datetime(2026, 12, 1, tzinfo=UTC),
+    valid_until=datetime(2027, 3, 1, tzinfo=UTC),
+)
+```
+
+- `owner`, `verified_at` and `valid_until` go together, all three or none; a partial
+  set raises `ValueError`. Both dates must be `datetime` (text, numbers and plain
+  dates raise), `verified_at` may not be after now (5 minutes of clock skew allowed),
+  and `valid_until` must be after `verified_at`. An owner or source that is empty,
+  oversized (256 and 2048 characters) or carries a control character, such as a
+  newline that could open a new line of prompt, is refused.
+- Engram stores the SHA-256 of the content that was verified. The verification holds
+  for that content only.
+- A copy of a known `source` written with no verification of its own takes the
+  source's newest verification. If its content is the content that was verified, it
+  reads as verified; if not, as `changed`. So a nightly refresh that brings the same
+  page keeps it verified, and one that brings a different page does not.
+- Engram records what the caller declares, as it does for `provenance`. The MCP
+  `remember` tool takes none of these fields, so a model cannot mark its own write
+  verified.
+
+What `recall()` makes of them, judged at `as_of` when it is set and now otherwise, is
+`SearchResult.freshness`:
+
+| `freshness` | Meaning | `taint_labels` |
+|---|---|---|
+| `verified` | an owner verified this exact content and the verification still holds | `[]` |
+| `unverified` | nobody verified it, or the record is incomplete, unreadable or dated after the moment asked about; every document written before these fields existed | `["unclassified"]` |
+| `changed` | verified once, but the content differs from what was verified | `["unclassified"]` |
+| `expired` | the verification has ended; left out of recall unless `include_expired=True` | `["unclassified"]` |
+
+`unclassified` is the taint label the agent gates already use for a source nobody
+vouched for (tokenfuse's agent firewall fails closed on it, and agent-passport's taint
+events carry it in `labels`), so a gate in front of the agent can treat the content as
+untrusted without learning a new word.
+
+---
+
+### `verify(episode_id, *, owner, valid_until, verified_at=None) → None`
+
+Record that `owner` verified an episode already in the store, bound to its current
+content. `verified_at` defaults to now. Later copies of the same `source` inherit the
+verification. Raises `KeyError` for an unknown id or another agent's episode, and
+`ValueError` for a malformed verification.
+
+```python
+mem.verify(ep_id, owner="sre", valid_until=datetime(2027, 1, 1, tzinfo=UTC))
+```
+
 ---
 
 ### `observe_many(items) → list[str]`
@@ -119,11 +179,11 @@ ids = mem.observe_many([
 ])
 ```
 
-`ObserveInput` fields: `content` (required), `actors`, `tags`, `salience` (default 0.5), `emotional_valence` (default 0.0), `timestamp`, `provenance` (default `"external"`), `quarantined` (default `False`).
+`ObserveInput` fields: `content` (required), `actors`, `tags`, `salience` (default 0.5), `emotional_valence` (default 0.0), `timestamp`, `provenance` (default `"external"`), `quarantined` (default `False`), `source`, `owner`, `verified_at`, `valid_until` (see [source freshness](#source-freshness-owner-verification-date-expiry); a copy later in the batch inherits from an earlier copy of the same source).
 
 ---
 
-### `recall(query, k, *, mode, depth, decay, vector_weight, fts_weight, as_of, cross_agent, candidate_limit) → list[SearchResult]`
+### `recall(query, k, *, mode, depth, decay, vector_weight, fts_weight, as_of, cross_agent, candidate_limit, include_expired) → list[SearchResult]`
 
 ```python
 # Default: hybrid, BM25 keyword blended with cosine vector
@@ -160,7 +220,14 @@ there is no inner limit left to tune.
 
 `SearchResult` fields: `episode`, `score` (0–1, higher is better - derived
 from the L2 distance of unit-norm embeddings, so monotone in cosine),
-`distance` (raw L2 from sqlite-vec), `importance`.
+`distance` (raw L2 from sqlite-vec), `importance`, `freshness`, and the property
+`taint_labels` (see [source freshness](#source-freshness-owner-verification-date-expiry)).
+
+Documents whose verification has ended are left out by default, in every mode, and the
+result is still filled with `k` documents that hold: each search reads as many extra
+rows as there are expired documents, then drops them. A store with no expiry dates
+reads exactly the rows it read before. `include_expired=True` returns them, marked
+`expired`.
 
 User-supplied query strings are safe to pass even when they contain FTS5
 operators (`*`, `(`, `OR`, `NOT`, `-`, `"`); tokens are escaped and wrapped
@@ -606,7 +673,7 @@ Five tools are registered:
 | Tool | Purpose |
 |---|---|
 | `remember` | Store a memory. `kind="episodic"` (default) takes `content`; `kind="semantic"` takes `subject`/`predicate`/`object` instead - the structured triple, not free text. `agent_id` is optional and must be the server's own. An episodic memory takes an optional `provenance` that can only lower the server's (`tool` or `external`); a semantic fact takes none, since it reports the least trusted source among its episodes, and takes `shared` (default `false`). Both take `read_untrusted`. Returns the stored `provenance` and `quarantined`. |
-| `recall` | Retrieve this agent's memories relevant to a natural-language `query`, with `mode="hybrid"` (default), `"cosine"`, or `"spreading"`, and an optional `limit`. Each result carries its `provenance` and `quarantined`. |
+| `recall` | Retrieve this agent's memories relevant to a natural-language `query`, with `mode="hybrid"` (default), `"cosine"`, or `"spreading"`, and an optional `limit`. Each result carries its `provenance` and `quarantined`, its `source`, `owner`, `verified_at` and `valid_until`, its `freshness` and its `taint_labels`. Expired documents are left out unless `include_expired` is true. |
 | `why` | Explain a memory's provenance by id - extraction chain, confidence, writer and sharing for a fact, encoding/access metadata for an episode. Both kinds report a `provenance` (for a fact, the least trusted source it reports) and `quarantined`. A fact also reports `refuted_by` and `undermined_by`. |
 | `forget` | Permanently delete one of this agent's memories (episodic or semantic) by id. Irreversible. |
 | `stats` | Counts (episodic, semantic, procedural - the last is always 0, see below), fact validity breakdown, entity/reflection counts, db file size, a `scope` object naming which counts are this agent's, and the `session` quarantine state. |

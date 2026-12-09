@@ -409,9 +409,12 @@ def test_verification_dates_that_are_not_datetimes_are_refused(
     verified_at: Any, valid_until: Any
 ) -> None:
     with Engram(path=":memory:") as mem:
+        # The control: the same call with real datetimes is accepted, so the
+        # refusal below is about the types and not about the arguments.
+        mem.observe("Typed right", owner="x", **_verified())
         with pytest.raises((TypeError, ValueError)):
             mem.observe("Typed wrong", owner="x", verified_at=verified_at, valid_until=valid_until)
-        assert mem._store.episode_count() == 0
+        assert mem._store.episode_count() == 1
 
 
 @pytest.mark.parametrize(
@@ -431,9 +434,11 @@ def test_verification_dates_that_are_not_datetimes_are_refused(
 def test_an_owner_or_source_that_could_rewrite_a_prompt_is_refused(bad: dict[str, Any]) -> None:
     fields: dict[str, Any] = {"source": "wiki/page", **_verified(), **bad}
     with Engram(path=":memory:") as mem:
+        # The control: a plain owner and source are accepted.
+        mem.observe("A good page", source="wiki/page", **_verified())
         with pytest.raises((TypeError, ValueError)):
             mem.observe("A page", **fields)
-        assert mem._store.episode_count() == 0
+        assert mem._store.episode_count() == 1
 
 
 # ----------------------------------------------------------------------
