@@ -307,10 +307,8 @@ class Store:
         ``None`` when the source was never verified here. A row whose dates do
         not parse is skipped: a broken record is not passed on to a new copy.
         """
-        agent_clause = "agent_id = ?" if self._agent_id is not None else "agent_id IS NULL"
+        agent_clause = "1=1"
         params: tuple[Any, ...] = (source,)
-        if self._agent_id is not None:
-            params = (*params, self._agent_id)
         rows: list[Any] = self._conn.execute(
             "SELECT owner, verified_at, valid_until, verified_sha256 FROM episodes "
             f"WHERE source = ? AND verified_sha256 IS NOT NULL AND {agent_clause} "

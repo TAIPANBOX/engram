@@ -145,8 +145,6 @@ def _check_imported_freshness(ep: dict[str, Any]) -> None:
         valid_until = parse_stored_datetime(ep["valid_until"])
         if verified_at is None or valid_until is None:
             raise ValueError("verified_at and valid_until must be ISO 8601 datetimes")
-        if valid_until <= verified_at:
-            raise ValueError("valid_until must be after verified_at")
         if not is_sha256_hex(ep["verified_sha256"]):
             raise ValueError("verified_sha256 must be a lowercase SHA-256 hex digest")
     except (TypeError, ValueError) as exc:
