@@ -31,7 +31,8 @@ def _l2_normalize(vec: np.ndarray) -> np.ndarray:
     norm = float(np.linalg.norm(vec))
     if norm <= 0.0:
         return vec
-    return vec / norm
+    scaled: np.ndarray = vec / norm
+    return scaled
 
 
 class Embedder:
