@@ -24,7 +24,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.15"
           cache: "pip"
 
       - name: Install dependencies
@@ -46,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     # NOTE: macOS is intentionally not in the matrix. The GitHub-hosted macOS
     # Python (actions/setup-python) is built without loadable SQLite extension
     # support, so sqlite-vec cannot load (conn.enable_load_extension is absent).
@@ -91,7 +91,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
+          python-version: "3.15"
           cache: "pip"
 
       - name: Install SQLCipher system library
@@ -134,7 +134,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.15"
           cache: "pip"
 
       - name: Install package + pip-audit
