@@ -17,6 +17,11 @@
 #     helpers; Engram's own code imports nltk nowhere and never calls those
 #     helpers, and no patched nltk was published when this was added. Same rule:
 #     drop the ignore the day nltk ships a fix.
+#   CVE-2026-137940 (@decided 2026-12-26: the ignore is added): pillow, pulled
+#     by fastembed. A crash in ImageMath when INT32_MIN is divided by -1. Engram
+#     embeds text only: its own code imports PIL nowhere, opens no image and
+#     never reaches ImageMath. The fix is merged in Pillow and 13.0.0 is still
+#     the newest release; drop the ignore once a release carries it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -27,4 +32,5 @@ fi
 
 exec pip-audit --skip-editable \
   --ignore-vuln PYSEC-2026-597 \
-  --ignore-vuln PYSEC-2026-3740
+  --ignore-vuln PYSEC-2026-3740 \
+  --ignore-vuln CVE-2026-137940
