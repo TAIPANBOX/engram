@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-29
+
 ### Added
 - **Source freshness: a fresh copy of a source is not a fresh fact.** `observe()`, `ObserveInput` and `AsyncEngram.observe()` take `source`, `owner`, `verified_at` and `valid_until`; the last three go together or not at all. Engram stores the SHA-256 of the content that was verified. A copy of a known `source` written without a verification of its own inherits the source's newest one, hash included, so a refresh that brings the same content stays verified and one that brings different content reads as `changed`. `Engram.verify(episode_id, *, owner, valid_until, verified_at=None)` (and `AsyncEngram.verify`) verifies a document already in the store.
 - **`SearchResult.freshness` and `SearchResult.taint_labels`.** Every recall result says whether it is `verified`, `unverified`, `changed` or `expired`, judged at `as_of` or now. `taint_labels` is empty for a verified document and `["unclassified"]` for anything else: the label the agent gates already use for a source nobody vouched for. The LangChain retriever and the LlamaIndex memory put both in their metadata; the MCP `recall` tool returns them with `source`, `owner`, `verified_at` and `valid_until`.
